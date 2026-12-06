@@ -207,9 +207,24 @@ describe("createToolServerFactory", () => {
     expect(long.body.message).toHaveLength(256)
   })
 
-  it("cuts messages at maxErrorMessage instead", async () => {
-    const long = await call(options({ maxErrorMessage: 300 }), "long")
-    expect(long.body.message).toHaveLength(300)
+  it("cuts every error message at maxErrorMessage instead", async () => {
+    expect((await call(options({ maxErrorMessage: 300 }), "long")).body.message).toHaveLength(300)
+    const short = options({ maxErrorMessage: 3 })
+    const refuse = () => new Refusal("FORBIDDEN", "Not signed in.")
+    const deny = async () => new Refusal("ACCESS_DENIED", "nope nope")
+    const cases: [ToolServerOptions<Ctx>, string, Record<string, unknown>, string][] = [
+      [short, "nope", {}, "Unk"],
+      [{ ...short, buildContext: refuse }, "ok", {}, "Not"],
+      [short, "ok", { n: "x" }, "/n "],
+      [{ ...short, authorize: deny }, "guarded", {}, "nop"],
+      [short, "bad_output", {}, "Int"],
+      [short, "tool_error", {}, "aga"],
+      [short, "long", {}, "xxx"],
+      [short, "boom", {}, "Int"],
+    ]
+    for (const [opts, tool, args, cut] of cases) {
+      expect((await call(opts, tool, args)).body.message, tool).toBe(cut)
+    }
   })
 
   it("answers the kit's ToolError with its stored result, without mapError", async () => {
