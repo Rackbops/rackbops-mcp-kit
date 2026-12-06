@@ -18,15 +18,17 @@ From `@rackbops/mcp-kit`:
   (`(args, ctx)`, `(principal, args, signal)`); `ToolHandler<Ctx>` is the `(args, ctx)` shape.
 - `ToolError(code, message, result?)`, `ToolResult` and `withContent(output, imageBlocks)`. The
   dispatcher answers a `ToolError` itself as `{code, message, result?}` (a `DUPLICATE` carries the
-  stored answer as `result`); it never reaches `mapError`.
+  stored answer as `result`), wherever it is thrown (`buildContext`, `authorize` or the handler); it
+  never reaches `mapError`. A server must throw this package's `ToolError`, not a copy of its own.
 - `createToolServerFactory(options)`: the `tools/list` and `tools/call` dispatcher over the SDK's
   low-level `Server` (never `registerTool`), returning an `McpServerFactory`. Unknown tool and invalid
   input answer `INVALID_INPUT` (`"<instancePath or (root)> <ajv message>"`); every failure is
   `{isError: true, content: [{type: "text", text: JSON.stringify({code, message, ...extras})}]}` with
-  `message` cut to `maxErrorMessage` characters (default 256); an unexpected throw is logged and
-  answered generically, never with `err.message`; output is validated against its own `outputSchema`,
-  and output that fails it answers that the tool has run and any change may already be saved, so read
-  it back before retrying. A call runs in this order: unknown
+  `message` cut to `maxErrorMessage` characters (default 256), and `extras` never replace `code` or
+  `message`; an unexpected throw is logged and answered generically, never with `err.message`; output
+  is validated against its own `outputSchema`. Once the handler has returned, output that fails that
+  check, or an unexpected throw while rendering it, answers that the tool has run and any change may
+  already be saved, so read it back before retrying. A call runs in this order: unknown
   tool, `buildContext`, input validation, `authorize`, the handler, `renderResult`, output validation.
   The handler shape is `(args, ctx) => Promise<unknown>` (`ToolHandler<Ctx>`).
 - The five hooks (all in the options): `buildContext({request, call})` returns the handler's context or
@@ -36,7 +38,7 @@ From `@rackbops/mcp-kit`:
   unexpected failures and for output failing its schema (the kit picks none: both `INTERNAL` and
   `UPSTREAM_UNAVAILABLE` are shipped identifiers); `renderResult(output, toolName)` returns
   `{structured, content}`. Also `onList(count)` and `logger(message, err?)` (default `console.error`).
-- Two optional settings: `maxErrorMessage` (default 256) and `environment`, a deployment label added
+- Two optional settings: `maxErrorMessage` (a positive integer, default 256) and `environment`, a deployment label added
   as `environment` to every answer whose tool's `outputSchema` declares that property, a `ToolError`'s
   stored `result` included. It is added before `renderResult`, so `jsonResult`'s text carries it too.
 - `summaryResult(output, extra?)` (text is `structuredContent.summary`) and `jsonResult(output, extra?)`

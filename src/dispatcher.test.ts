@@ -80,8 +80,9 @@ const handlers: Record<string, ToolHandler<Ctx>> = {
   },
   guarded: async () => ({ summary: "ran" }),
   env: async (a) => (a.n === 1 ? withContent({ summary: "e" }, [IMG]) : { summary: "e" }),
-  env_dup: async () => {
-    throw new ToolError("DUPLICATE", "again", { summary: "stored" })
+  env_dup: async (a) => {
+    const stored = a.n === 1 ? "plain" : a.n === 2 ? null : { summary: "stored" }
+    throw new ToolError("DUPLICATE", "again", stored)
   },
 }
 
@@ -227,6 +228,42 @@ describe("createToolServerFactory", () => {
     }
   })
 
+  it("refuses a maxErrorMessage that is not a positive integer", () => {
+    for (const bad of [0, -1, 1.5, Number.NaN]) {
+      expect(() => createToolServerFactory(options({ maxErrorMessage: bad }))).toThrow(
+        /maxErrorMessage/,
+      )
+    }
+  })
+
+  it("never lets extra replace the code or the cut message", async () => {
+    const mapError = () => ({
+      code: "RATE_LIMITED",
+      message: "short",
+      extra: { code: "OTHER", message: "y".repeat(400), retry_after_seconds: 7 },
+    })
+    const { body } = await call(options({ mapError }), "long")
+    expect(body).toEqual({ code: "RATE_LIMITED", message: "short", retry_after_seconds: 7 })
+  })
+
+  it("warns after the tool ran when rendering throws, and not before", async () => {
+    const run = vi.fn(handlers.ok)
+    const renderResult = () => {
+      throw new Error("render bug")
+    }
+    const opts = options({
+      registry: buildRegistry(contract, { ...handlers, ok: run }),
+      renderResult,
+    })
+    const { body } = await call(opts, "ok")
+    expect(run).toHaveBeenCalledOnce()
+    expect(body).toEqual({
+      code: "INTERNAL",
+      message:
+        "Internal error after the tool ran: any change it makes may already be saved. Read it back before retrying.",
+    })
+  })
+
   it("answers the kit's ToolError with its stored result, without mapError", async () => {
     const mapError = vi.fn(() => undefined)
     const dup = await call(options({ mapError }), "tool_error")
@@ -243,6 +280,9 @@ describe("createToolServerFactory", () => {
     expect(pic.res.content).toEqual([{ type: "text", text: "e" }, IMG])
     const stored = await call(env, "env_dup")
     expect(stored.body.result).toEqual({ summary: "stored", environment: "dev" })
+    // A stored answer that is not an object is passed through as is.
+    expect((await call(env, "env_dup", { n: 1 })).body.result).toBe("plain")
+    expect((await call(env, "env_dup", { n: 2 })).body.result).toBeNull()
     // A tool whose schema has no environment field is left alone, fresh and stored.
     expect((await call(env, "ok")).res.structuredContent).toEqual({ summary: "hello world" })
     expect((await call(env, "tool_error")).body.result).toEqual({ summary: "stored" })

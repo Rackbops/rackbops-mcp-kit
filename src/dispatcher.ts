@@ -102,7 +102,8 @@ function errorResult(
   max: number,
   extra?: Readonly<Record<string, unknown>>,
 ) {
-  const body = { code, message: message.slice(0, max), ...extra }
+  // `extra` first, so it can never replace the code or the cut message.
+  const body = { ...extra, code, message: message.slice(0, max) }
   return {
     isError: true as const,
     content: [{ type: "text" as const, text: JSON.stringify(body) }],
@@ -147,6 +148,10 @@ export function summaryResult(output: unknown, extra: readonly ContentBlock[] = 
 export function createToolServerFactory<Ctx>(options: ToolServerOptions<Ctx>): McpServerFactory {
   const { registry, info, environment } = options
   const max = options.maxErrorMessage ?? 256
+  // An empty message would fail a contract's `minLength: 1` on every error.
+  if (!Number.isInteger(max) || max < 1) {
+    throw new Error(`maxErrorMessage must be a positive integer, got ${max}`)
+  }
   const log: Logger =
     options.logger ?? ((m, e) => (e === undefined ? console.error(m) : console.error(m, e)))
   const labelled: ReadonlySet<string> = new Set(
@@ -185,6 +190,7 @@ export function createToolServerFactory<Ctx>(options: ToolServerOptions<Ctx>): M
       if (!handler || !inputValidate || !outputValidate) {
         return errorResult("INVALID_INPUT", `Unknown tool: ${name}`, max)
       }
+      let ran = false
       try {
         const ctx = await options.buildContext({ request, call })
         if (ctx instanceof Refusal) {
@@ -200,6 +206,7 @@ export function createToolServerFactory<Ctx>(options: ToolServerOptions<Ctx>): M
           return errorResult(denied.code, denied.message, max, denied.extra)
         }
         const output = await handler(candidate as Record<string, unknown>, ctx)
+        ran = true
         // Labelled before rendering, so a JSON text block carries the label too.
         const rendered = options.renderResult(
           output instanceof ToolResult
@@ -232,7 +239,7 @@ export function createToolServerFactory<Ctx>(options: ToolServerOptions<Ctx>): M
         }
         // Never return err.message: it may carry a path or a raw driver error.
         log(`${info.name}: ${name} threw an unexpected error:`, err)
-        return errorResult(options.internalError, GENERIC, max)
+        return errorResult(options.internalError, ran ? AFTER_RUN : GENERIC, max)
       }
     })
     return server
