@@ -262,6 +262,18 @@ describe("createToolServerFactory", () => {
       message:
         "Internal error after the tool ran: any change it makes may already be saved. Read it back before retrying.",
     })
+    // A throw before the handler runs (here in buildContext, with the same renderer) is generic.
+    const before = await call(
+      {
+        ...opts,
+        buildContext: () => {
+          throw new Error("context bug")
+        },
+      },
+      "ok",
+    )
+    expect(before.body).toEqual({ code: "INTERNAL", message: "Internal error." })
+    expect(run).toHaveBeenCalledOnce()
   })
 
   it("answers the kit's ToolError with its stored result, without mapError", async () => {

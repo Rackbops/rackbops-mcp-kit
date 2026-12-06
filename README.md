@@ -23,7 +23,7 @@ From `@rackbops/mcp-kit`:
 - `createToolServerFactory(options)`: the `tools/list` and `tools/call` dispatcher over the SDK's
   low-level `Server` (never `registerTool`), returning an `McpServerFactory`. Unknown tool and invalid
   input answer `INVALID_INPUT` (`"<instancePath or (root)> <ajv message>"`); every failure is
-  `{isError: true, content: [{type: "text", text: JSON.stringify({code, message, ...extras})}]}` with
+  `{isError: true, content: [{type: "text", text: JSON.stringify({...extras, code, message})}]}` with
   `message` cut to `maxErrorMessage` characters (default 256), and `extras` never replace `code` or
   `message`; an unexpected throw is logged and answered generically, never with `err.message`; output
   is validated against its own `outputSchema`. Once the handler has returned, output that fails that

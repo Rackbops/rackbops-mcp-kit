@@ -16,7 +16,7 @@ import {
 // The tools/call dispatcher, hand-dispatched over the low-level Server and never `registerTool`:
 // registerTool turns an unexpected throw into a protocol-level error with no body a caller can act
 // on. Owning tools/call means every failure, a bug in the server included, is a tool result whose
-// body is `{code, message, ...extras}` JSON.
+// body is `{code, message}` JSON plus any extras.
 //
 // What differs between servers is five hooks, never a branch on which server is calling:
 // buildContext, authorize, mapError, internalError and renderResult. The kit's own `ToolError` is
