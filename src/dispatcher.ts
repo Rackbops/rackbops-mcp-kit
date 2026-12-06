@@ -5,15 +5,22 @@ import type {
 } from "@modelcontextprotocol/server"
 import { Server } from "@modelcontextprotocol/server"
 import type { ErrorObject } from "ajv"
-import { type ImageBlock, type Registry, type ToolHandler, ToolResult } from "./registry.js"
+import {
+  type ImageBlock,
+  type Registry,
+  ToolError,
+  type ToolHandler,
+  ToolResult,
+} from "./registry.js"
 
 // The tools/call dispatcher, hand-dispatched over the low-level Server and never `registerTool`:
 // registerTool turns an unexpected throw into a protocol-level error with no body a caller can act
 // on. Owning tools/call means every failure, a bug in the server included, is a tool result whose
-// body is `{code, message, ...extras}` JSON.
+// body is `{code, message}` JSON plus any extras.
 //
 // What differs between servers is five hooks, never a branch on which server is calling:
-// buildContext, authorize, mapError, internalError and renderResult.
+// buildContext, authorize, mapError, internalError and renderResult. The kit's own `ToolError` is
+// answered as `{code, message, result?}` without reaching mapError.
 //
 // Order of a call: unknown tool -> buildContext -> input validation -> authorize -> handler ->
 // renderResult -> output validation.
@@ -64,7 +71,9 @@ export interface ToolServerOptions<Ctx> {
   /** Runs after input validation and before the handler. Return a `Refusal` or throw to refuse. */
   // biome-ignore lint/suspicious/noConfusingVoidType: a gate that only throws should not have to return undefined
   authorize?(ctx: Ctx, toolName: string): void | Refusal | Promise<void | Refusal>
-  /** Maps an error the server expects; `undefined` means unexpected (logged, answered generically). */
+  /** Maps an error the server expects (the kit's `ToolError` never reaches it); `undefined` means
+   *  unexpected (logged, answered generically), and so does a throw or an answer without a string
+   *  `code` and `message`. */
   mapError(err: unknown): MappedError | undefined
   /** Code for an unexpected failure and for output failing its own schema. */
   internalError: string
@@ -74,12 +83,27 @@ export interface ToolServerOptions<Ctx> {
   onList?(count: number): void
   /** Receives log lines; default `console.error`. */
   logger?: Logger
+  /** Longest error `message` sent; longer ones are cut. Default 256. */
+  maxErrorMessage?: number
+  /** Added as `environment` to every answer whose tool's outputSchema declares that property, a stored
+   *  answer carried on a `ToolError` included, so a test server's answer is never taken for real data. */
+  environment?: string
 }
 
 const GENERIC = "Internal error."
+// The handler has run, so a write it made is already saved (Meals for Two #747): say so, so the
+// caller reads it back instead of repeating the write.
+const AFTER_RUN =
+  "Internal error after the tool ran: any change it makes may already be saved. Read it back before retrying."
 
-function errorResult(code: string, message: string, extra?: Readonly<Record<string, unknown>>) {
-  const body = { code, message: message.slice(0, 256), ...extra }
+function errorResult(
+  code: string,
+  message: string,
+  max: number,
+  extra?: Readonly<Record<string, unknown>>,
+) {
+  // `extra` first, so it can never replace the code or the cut message.
+  const body = { ...extra, code, message: message.slice(0, max) }
   return {
     isError: true as const,
     content: [{ type: "text" as const, text: JSON.stringify(body) }],
@@ -122,9 +146,26 @@ export function summaryResult(output: unknown, extra: readonly ContentBlock[] = 
 }
 
 export function createToolServerFactory<Ctx>(options: ToolServerOptions<Ctx>): McpServerFactory {
-  const { registry, info } = options
+  const { registry, info, environment } = options
+  const max = options.maxErrorMessage ?? 256
+  // An empty message would fail a contract's `minLength: 1` on every error.
+  if (!Number.isInteger(max) || max < 1) {
+    throw new Error(`maxErrorMessage must be a positive integer, got ${max}`)
+  }
   const log: Logger =
     options.logger ?? ((m, e) => (e === undefined ? console.error(m) : console.error(m, e)))
+  const labelled: ReadonlySet<string> = new Set(
+    registry.catalog
+      .filter((t) => {
+        const props = (t.outputSchema as { properties?: Record<string, unknown> }).properties
+        return props !== undefined && "environment" in props
+      })
+      .map((t) => t.name),
+  )
+  const label = (tool: string, value: unknown): unknown =>
+    environment !== undefined && typeof value === "object" && value !== null && labelled.has(tool)
+      ? { ...value, environment }
+      : value
   return (request) => {
     const server = new Server(
       info.title === undefined
@@ -147,36 +188,58 @@ export function createToolServerFactory<Ctx>(options: ToolServerOptions<Ctx>): M
       const inputValidate = registry.inputValidators.get(name)
       const outputValidate = registry.outputValidators.get(name)
       if (!handler || !inputValidate || !outputValidate) {
-        return errorResult("INVALID_INPUT", `Unknown tool: ${name}`)
+        return errorResult("INVALID_INPUT", `Unknown tool: ${name}`, max)
       }
+      let ran = false
       try {
         const ctx = await options.buildContext({ request, call })
         if (ctx instanceof Refusal) {
           log(`${info.name}: ${name} refused: ${ctx.code}`)
-          return errorResult(ctx.code, ctx.message, ctx.extra)
+          return errorResult(ctx.code, ctx.message, max, ctx.extra)
         }
         const candidate = args ?? {}
         if (!inputValidate(candidate)) {
-          return errorResult("INVALID_INPUT", firstAjvError(inputValidate.errors))
+          return errorResult("INVALID_INPUT", firstAjvError(inputValidate.errors), max)
         }
         const denied = await options.authorize?.(ctx, name)
-        if (denied instanceof Refusal) return errorResult(denied.code, denied.message, denied.extra)
+        if (denied instanceof Refusal) {
+          return errorResult(denied.code, denied.message, max, denied.extra)
+        }
         const output = await handler(candidate as Record<string, unknown>, ctx)
-        const rendered = options.renderResult(output, name)
+        ran = true
+        // Labelled before rendering, so a JSON text block carries the label too.
+        const rendered = options.renderResult(
+          output instanceof ToolResult
+            ? new ToolResult(label(name, output.output), output.content)
+            : label(name, output),
+          name,
+        )
         if (!outputValidate(rendered.structured)) {
           log(`${info.name}: ${name} produced output failing its own outputSchema`)
-          return errorResult(options.internalError, GENERIC)
+          return errorResult(options.internalError, AFTER_RUN, max)
         }
         return {
           content: [...rendered.content],
           structuredContent: rendered.structured as Record<string, unknown>,
         }
       } catch (err) {
-        const mapped = options.mapError(err)
-        if (mapped) return errorResult(mapped.code, mapped.message, mapped.extra)
+        if (err instanceof ToolError) {
+          const stored = err.result === undefined ? undefined : { result: label(name, err.result) }
+          return errorResult(err.code, err.message, max, stored)
+        }
+        let mapped: MappedError | undefined
+        try {
+          mapped = options.mapError(err)
+        } catch (mapErr) {
+          // A broken mapper must not turn the answer into a protocol error carrying its message.
+          log(`${info.name}: mapError threw while mapping a ${name} error:`, mapErr)
+        }
+        if (typeof mapped?.code === "string" && typeof mapped.message === "string") {
+          return errorResult(mapped.code, mapped.message, max, mapped.extra)
+        }
         // Never return err.message: it may carry a path or a raw driver error.
         log(`${info.name}: ${name} threw an unexpected error:`, err)
-        return errorResult(options.internalError, GENERIC)
+        return errorResult(options.internalError, ran ? AFTER_RUN : GENERIC, max)
       }
     })
     return server

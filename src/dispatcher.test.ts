@@ -33,7 +33,23 @@ const entry = (name: string): ToolCatalogEntry => ({
     openWorldHint: false,
   },
 })
-const contract = ["ok", "picture", "bad_output", "boom", "tool_error", "long", "guarded"].map(entry)
+// A tool whose output may carry the deployment's `environment` label.
+const labelledEntry = (name: string): ToolCatalogEntry => {
+  const e = entry(name)
+  const out = e.outputSchema as { properties: Record<string, unknown> }
+  return {
+    ...e,
+    outputSchema: {
+      ...e.outputSchema,
+      properties: { ...out.properties, environment: { type: "string" } },
+    },
+  }
+}
+const contract = [
+  ...["ok", "picture", "bad_output", "boom", "tool_error", "long", "guarded"].map(entry),
+  ...["env", "env_dup"].map(labelledEntry),
+]
+const IMG = { type: "image", data: "QUJD", mimeType: "image/png" } as const
 
 interface Ctx {
   who: string
@@ -63,6 +79,11 @@ const handlers: Record<string, ToolHandler<Ctx>> = {
     throw new Expected("RATE_LIMITED", "x".repeat(400), 7)
   },
   guarded: async () => ({ summary: "ran" }),
+  env: async (a) => (a.n === 1 ? withContent({ summary: "e" }, [IMG]) : { summary: "e" }),
+  env_dup: async (a) => {
+    const stored = a.n === 1 ? "plain" : a.n === 2 ? null : { summary: "stored" }
+    throw new ToolError("DUPLICATE", "again", stored)
+  },
 }
 
 function options(over: Partial<ToolServerOptions<Ctx>> = {}): ToolServerOptions<Ctx> {
@@ -71,8 +92,6 @@ function options(over: Partial<ToolServerOptions<Ctx>> = {}): ToolServerOptions<
     registry: buildRegistry(contract, handlers),
     buildContext: () => ({ who: "world" }),
     mapError: (err) => {
-      if (err instanceof ToolError)
-        return { code: err.code, message: err.message, extra: { result: err.result } }
       if (err instanceof Expected)
         return { code: err.code, message: err.message, extra: { retry_after_seconds: err.retry } }
       return undefined
@@ -155,13 +174,17 @@ describe("createToolServerFactory", () => {
     expect(logger).toHaveBeenCalledOnce()
   })
 
-  it("answers output failing its own schema generically, with the configured internal code", async () => {
+  it("answers output failing its own schema with the configured internal code and an after-run warning", async () => {
     const logger = vi.fn()
     const { body } = await call(
       options({ logger, internalError: "UPSTREAM_UNAVAILABLE" }),
       "bad_output",
     )
-    expect(body).toEqual({ code: "UPSTREAM_UNAVAILABLE", message: "Internal error." })
+    expect(body).toEqual({
+      code: "UPSTREAM_UNAVAILABLE",
+      message:
+        "Internal error after the tool ran: any change it makes may already be saved. Read it back before retrying.",
+    })
     expect(logger).toHaveBeenCalledOnce()
   })
 
@@ -179,12 +202,127 @@ describe("createToolServerFactory", () => {
   })
 
   it("maps expected errors through mapError: extras, and a message cut to 256", async () => {
-    const dup = await call(options(), "tool_error")
-    expect(dup.body).toEqual({ code: "DUPLICATE", message: "again", result: { summary: "stored" } })
     const long = await call(options(), "long")
     expect(long.body.code).toBe("RATE_LIMITED")
     expect(long.body.retry_after_seconds).toBe(7)
     expect(long.body.message).toHaveLength(256)
+  })
+
+  it("cuts every error message at maxErrorMessage instead", async () => {
+    expect((await call(options({ maxErrorMessage: 300 }), "long")).body.message).toHaveLength(300)
+    const short = options({ maxErrorMessage: 3 })
+    const refuse = () => new Refusal("FORBIDDEN", "Not signed in.")
+    const deny = async () => new Refusal("ACCESS_DENIED", "nope nope")
+    const cases: [ToolServerOptions<Ctx>, string, Record<string, unknown>, string][] = [
+      [short, "nope", {}, "Unk"],
+      [{ ...short, buildContext: refuse }, "ok", {}, "Not"],
+      [short, "ok", { n: "x" }, "/n "],
+      [{ ...short, authorize: deny }, "guarded", {}, "nop"],
+      [short, "bad_output", {}, "Int"],
+      [short, "tool_error", {}, "aga"],
+      [short, "long", {}, "xxx"],
+      [short, "boom", {}, "Int"],
+    ]
+    for (const [opts, tool, args, cut] of cases) {
+      expect((await call(opts, tool, args)).body.message, tool).toBe(cut)
+    }
+  })
+
+  it("refuses a maxErrorMessage that is not a positive integer", () => {
+    for (const bad of [0, -1, 1.5, Number.NaN]) {
+      expect(() => createToolServerFactory(options({ maxErrorMessage: bad }))).toThrow(
+        /maxErrorMessage/,
+      )
+    }
+  })
+
+  it("never lets extra replace the code or the cut message", async () => {
+    const mapError = () => ({
+      code: "RATE_LIMITED",
+      message: "short",
+      extra: { code: "OTHER", message: "y".repeat(400), retry_after_seconds: 7 },
+    })
+    const { body } = await call(options({ mapError }), "long")
+    expect(body).toEqual({ code: "RATE_LIMITED", message: "short", retry_after_seconds: 7 })
+  })
+
+  it("warns after the tool ran when rendering throws, and not before", async () => {
+    const run = vi.fn(handlers.ok)
+    const renderResult = () => {
+      throw new Error("render bug")
+    }
+    const opts = options({
+      registry: buildRegistry(contract, { ...handlers, ok: run }),
+      renderResult,
+    })
+    const { body } = await call(opts, "ok")
+    expect(run).toHaveBeenCalledOnce()
+    expect(body).toEqual({
+      code: "INTERNAL",
+      message:
+        "Internal error after the tool ran: any change it makes may already be saved. Read it back before retrying.",
+    })
+    // A throw before the handler runs (here in buildContext, with the same renderer) is generic.
+    const before = await call(
+      {
+        ...opts,
+        buildContext: () => {
+          throw new Error("context bug")
+        },
+      },
+      "ok",
+    )
+    expect(before.body).toEqual({ code: "INTERNAL", message: "Internal error." })
+    expect(run).toHaveBeenCalledOnce()
+  })
+
+  it("answers the kit's ToolError with its stored result, without mapError", async () => {
+    const mapError = vi.fn(() => undefined)
+    const dup = await call(options({ mapError }), "tool_error")
+    expect(dup.body).toEqual({ code: "DUPLICATE", message: "again", result: { summary: "stored" } })
+    expect(mapError).not.toHaveBeenCalled()
+  })
+
+  it("labels answers whose output schema declares environment, fresh and stored", async () => {
+    const env = options({ environment: "dev" })
+    const fresh = await call(env, "env")
+    expect(fresh.res.structuredContent).toEqual({ summary: "e", environment: "dev" })
+    const pic = await call(env, "env", { n: 1 })
+    expect(pic.res.structuredContent).toEqual({ summary: "e", environment: "dev" })
+    expect(pic.res.content).toEqual([{ type: "text", text: "e" }, IMG])
+    const stored = await call(env, "env_dup")
+    expect(stored.body.result).toEqual({ summary: "stored", environment: "dev" })
+    // A stored answer that is not an object is passed through as is.
+    expect((await call(env, "env_dup", { n: 1 })).body.result).toBe("plain")
+    expect((await call(env, "env_dup", { n: 2 })).body.result).toBeNull()
+    // A tool whose schema has no environment field is left alone, fresh and stored.
+    expect((await call(env, "ok")).res.structuredContent).toEqual({ summary: "hello world" })
+    expect((await call(env, "tool_error")).body.result).toEqual({ summary: "stored" })
+    // Labelled before rendering, so a JSON text block says the same.
+    const json = await call(
+      options({ environment: "dev", renderResult: (o) => jsonResult(o) }),
+      "env",
+    )
+    expect(JSON.parse(json.text)).toEqual({ summary: "e", environment: "dev" })
+    // Without the option nothing is added.
+    expect((await call(options(), "env")).res.structuredContent).toEqual({ summary: "e" })
+  })
+
+  it("answers generically when mapError throws or returns the wrong shape", async () => {
+    const broken: ToolServerOptions<Ctx>["mapError"][] = [
+      () => {
+        throw new Error("mapper C:\\secret")
+      },
+      () => ({ code: "RATE_LIMITED" }) as never,
+      () => ({ message: "no code" }) as never,
+    ]
+    for (const mapError of broken) {
+      const logger = vi.fn()
+      const { res, body } = await call(options({ mapError, logger }), "long")
+      expect(body).toEqual({ code: "INTERNAL", message: "Internal error." })
+      expect(JSON.stringify(res)).not.toContain("secret")
+      expect(logger).toHaveBeenCalled()
+    }
   })
 
   it("renders through renderResult: text, structured output, image blocks and the tool name", async () => {
