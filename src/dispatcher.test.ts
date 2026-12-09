@@ -46,7 +46,9 @@ const labelledEntry = (name: string): ToolCatalogEntry => {
   }
 }
 const contract = [
-  ...["ok", "picture", "bad_output", "boom", "tool_error", "long", "guarded"].map(entry),
+  ...["ok", "picture", "bad_output", "boom", "tool_error", "unserializable", "long", "guarded"].map(
+    entry,
+  ),
   ...["env", "env_dup"].map(labelledEntry),
 ]
 const IMG = { type: "image", data: "QUJD", mimeType: "image/png" } as const
@@ -74,6 +76,12 @@ const handlers: Record<string, ToolHandler<Ctx>> = {
   },
   tool_error: async () => {
     throw new ToolError("DUPLICATE", "again", { summary: "stored" })
+  },
+  unserializable: async (a) => {
+    const result: Record<string, unknown> = { summary: "x" }
+    if (a.n === 1) result.self = result
+    else result.big = 1n
+    throw new ToolError("DUPLICATE", "again", result)
   },
   long: async () => {
     throw new Expected("RATE_LIMITED", "x".repeat(400), 7)
@@ -274,6 +282,32 @@ describe("createToolServerFactory", () => {
     )
     expect(before.body).toEqual({ code: "INTERNAL", message: "Internal error." })
     expect(run).toHaveBeenCalledOnce()
+  })
+
+  it("answers a ToolError whose result cannot be serialized with the code and message alone", async () => {
+    for (const n of [0, 1]) {
+      const logger = vi.fn()
+      const { res, body } = await call(options({ logger }), "unserializable", { n })
+      expect(res.isError).toBe(true)
+      expect(body).toEqual({ code: "DUPLICATE", message: "again" })
+      expect(logger).toHaveBeenCalledOnce()
+    }
+  })
+
+  it("ignores a logger that throws, on every logging path", async () => {
+    const logger = () => {
+      throw new Error("logger down")
+    }
+    const unexpected = await call(options({ logger }), "boom")
+    expect(unexpected.res.isError).toBe(true)
+    expect(unexpected.body.code).toBe("INTERNAL")
+    const refused = await call(
+      options({ logger, buildContext: () => new Refusal("NOPE", "no") }),
+      "ok",
+    )
+    expect(refused.body).toEqual({ code: "NOPE", message: "no" })
+    const dropped = await call(options({ logger }), "unserializable")
+    expect(dropped.body).toEqual({ code: "DUPLICATE", message: "again" })
   })
 
   it("answers the kit's ToolError with its stored result, without mapError", async () => {

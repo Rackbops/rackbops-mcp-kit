@@ -96,18 +96,24 @@ const GENERIC = "Internal error."
 const AFTER_RUN =
   "Internal error after the tool ran: any change it makes may already be saved. Read it back before retrying."
 
-function errorResult(
+function buildErrorResult(
   code: string,
   message: string,
   max: number,
   extra?: Readonly<Record<string, unknown>>,
+  onDropped?: (reason: unknown) => void,
 ) {
-  // `extra` first, so it can never replace the code or the cut message.
-  const body = { ...extra, code, message: message.slice(0, max) }
-  return {
-    isError: true as const,
-    content: [{ type: "text" as const, text: JSON.stringify(body) }],
+  const cut = message.slice(0, max)
+  let text: string
+  try {
+    // `extra` first, so it can never replace the code or the cut message.
+    text = JSON.stringify({ ...extra, code, message: cut })
+  } catch (err) {
+    // A body that won't serialize (a BigInt, a cycle) must not become a protocol error.
+    onDropped?.(err)
+    text = JSON.stringify({ code, message: cut })
   }
+  return { isError: true as const, content: [{ type: "text" as const, text }] }
 }
 
 function firstAjvError(errors: ErrorObject[] | null | undefined): string {
@@ -152,8 +158,16 @@ export function createToolServerFactory<Ctx>(options: ToolServerOptions<Ctx>): M
   if (!Number.isInteger(max) || max < 1) {
     throw new Error(`maxErrorMessage must be a positive integer, got ${max}`)
   }
-  const log: Logger =
+  const rawLog: Logger =
     options.logger ?? ((m, e) => (e === undefined ? console.error(m) : console.error(m, e)))
+  // A throwing logger must not turn a tool result into a protocol error.
+  const log: Logger = (m, e) => {
+    try {
+      rawLog(m, e)
+    } catch {
+      // ignored
+    }
+  }
   const labelled: ReadonlySet<string> = new Set(
     registry.catalog
       .filter((t) => {
@@ -167,6 +181,15 @@ export function createToolServerFactory<Ctx>(options: ToolServerOptions<Ctx>): M
       ? { ...value, environment }
       : value
   return (request) => {
+    const errorResult = (
+      code: string,
+      message: string,
+      cap: number,
+      extra?: Readonly<Record<string, unknown>>,
+    ) =>
+      buildErrorResult(code, message, cap, extra, (err) =>
+        log(`${info.name}: dropped an unserializable error body for ${code}:`, err),
+      )
     const server = new Server(
       info.title === undefined
         ? { name: info.name, version: info.version }
